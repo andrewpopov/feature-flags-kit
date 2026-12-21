@@ -93,7 +93,7 @@ must never clobber an existing value.
 ## Install
 
 ```
-npm install github:andrewpopov/feature-flags-kit#v0.1.4
+npm install github:andrewpopov/feature-flags-kit#v0.1.5
 ```
 
 ## Use: sano-os-style, sync + SQL
@@ -160,19 +160,41 @@ if (snapshot.isEnabled('cloud_storage_v2')) {
 
 ## API
 
-| Export | Purpose |
-|---|---|
-| `defineFlags(defs, options?)` | Build a typed registry; rejects duplicate keys and normalized environment-key collisions unless explicitly aliased. |
-| `evaluateFlags(registry, stored, env, options?)` | Pure store -> environment -> default evaluator. No I/O, never throws. |
-| `createSyncFlags(registry, store, options?)` | Live per-call `SyncFlags` front end. |
-| `createAsyncFlags(registry, store, options?)` | Cached `AsyncFlags` front end with last-known-good. |
-| `createSqlFlagStore(driver, options?)` | `SyncFlagStore` over a structurally-typed sync SQL driver. |
-| `createBlobFlagStore(driver)` | `AsyncFlagStore` over a structurally-typed read/write(mutate) blob driver. `load()` treats an absent row as a healthy empty store (`[]`) but THROWS on a malformed blob (invalid JSON, a non-object root, or a non-boolean value) — corruption is an outage, not "no flags configured", so it engages `onStoreError`/the kill-switch instead of silently reverting to registry defaults. |
-| `FEATURE_FLAGS_SCHEMA_SQL` | `CREATE TABLE IF NOT EXISTS` DDL for the `sql` adapter's default schema — apps own their migration explicitly; this store never auto-creates the table. |
+One entry point, `@andrewpopov/feature-flags-kit` (`src/index.ts`). Zero runtime dependencies.
 
-`FlagDefinition`: `{ key, description, default, onStoreError? }`.
-`EvaluatedFlag`: `{ key, enabled, source, health }`.
-`FlagSnapshot`: `{ isEnabled, get, all, loadedAt, health }`.
+### Registry and evaluation
+
+- `defineFlags(defs: readonly FlagDefinition[], options?: DefineFlagsOptions): defs`: returns `defs` unchanged, with the literal key union preserved so an unknown key is a compile error. Options: `envKey` (default `defaultEnvKey`), `allowEnvKeyAliases` (env var names allowed to control more than one flag). Throws `defineFlags: duplicate flag key "<key>"` and `defineFlags: keys "<a>" and "<b>" both map to environment variable "<VAR>"`.
+- `evaluateFlags(registry, stored: StoredFlag[] | null, env, options?: EvaluateOptions): Map<string, EvaluatedFlag>`: pure and never throws. `stored === null` means the store threw: each flag then follows its `onStoreError` (`'default'` unless set; `'enabled'` or `'disabled'` give `source: 'store-error-policy'`), and every result has `health: 'store-unavailable'`.
+- `defaultEnvKey(key: string): string`: `FEATURE_` plus upper snake case; handles `dot.case`, `kebab-case` and `camelCase`.
+- `defaultParseBool(raw: string): boolean | undefined`: trimmed, case-insensitive; `1 true yes on` give `true`, `0 false no off` give `false`, anything else `undefined`.
+
+### Front ends
+
+- `createSyncFlags(registry, store: SyncFlagStore, options?: FlagsOptions): SyncFlags`: reads `store.load()` live on every call, no cache. A throwing `load()` calls `options.onStoreError(err)` and evaluates as the store-down case. Methods: `isEnabled(key)`, `get(key)`, `all()`, `set(key, enabled)`, `seed()` (`store.seedMissing` with registry defaults), `snapshot()`, `refresh()` (a no-op). `set` and `seed` errors propagate. Unknown keys throw `Unknown feature flag: "<key>"`.
+- `createAsyncFlags(registry, store: AsyncFlagStore, options?: FlagsOptions): AsyncFlags`: caches the last snapshot, loaded lazily once and reloaded only by `refresh()` or `loadSnapshot()`; there is no TTL. A failed reload after a successful one keeps the old values with `health: 'store-unavailable'`; with no earlier success it evaluates as the store-down case. Overlapping reloads commit newest-first only. Methods: `isEnabled(key)`, `get(key)`, `all()` (all `Promise`), `set`, `seed`, `loadSnapshot()`, `refresh()`, `snapshot()` (`null` until first load), `loadedAt` (`Date | null`).
+- `FlagsOptions` extends `EvaluateOptions` (`envKey`, `parseBool`) with `env` (default `process.env`, or `{}` outside Node) and `onStoreError(err)`.
+
+### Store adapters
+
+- `createSqlFlagStore(driver: SqlDriver, options?: SqlFlagStoreOptions): SyncFlagStore`: `table` defaults to `'feature_flags'`. `set` upserts; `seedMissing` is `INSERT ... ON CONFLICT(key) DO NOTHING` per flag. Throws `createSqlFlagStore: invalid table name "<table>"` unless the name matches `^[A-Za-z_][A-Za-z0-9_]*$`.
+- `createBlobFlagStore(driver: BlobDriver): AsyncFlagStore`: one JSON blob. An absent row loads as `[]` (healthy). `load()` throws on corruption: `Feature-flag blob is malformed: invalid JSON (...)`, `... expected a JSON object at the root, got <kind>`, `... value for "<key>" is not a boolean (got <type>)`. `set` and `seedMissing` go through `driver.write(mutate)`, which must be atomic.
+- `FEATURE_FLAGS_SCHEMA_SQL`: `CREATE TABLE IF NOT EXISTS feature_flags (key TEXT PRIMARY KEY, enabled INTEGER NOT NULL);`. The store never creates the table; apps own the migration.
+
+### Types
+
+- `FlagDefinition<K>`: `{ key, description, default, onStoreError? }`.
+- `StoredFlag`: `{ key, enabled }`.
+- `FlagSource`: `'store' | 'environment' | 'default' | 'store-error-policy'`.
+- `FlagHealth`: `'ok' | 'store-unavailable'`.
+- `EvaluatedFlag`: `{ key, enabled, source, health }`.
+- `FlagSnapshot<K>`: frozen `{ isEnabled, get, all, loadedAt, health }`; later store changes do not affect it.
+- `SyncFlagStore`, `AsyncFlagStore`: `load`, `set`, `seedMissing` (synchronous and `Promise` forms). `seedMissing` must insert only missing keys atomically.
+- `SyncFlags<K>`, `AsyncFlags<K>`, `FlagsOptions`: the front ends above.
+- `EvaluateOptions`: `{ envKey?, parseBool? }`.
+- `DefineFlagsOptions`: `{ envKey?, allowEnvKeyAliases? }`.
+- `FlagKeys<T>`: the key union of a registry.
+- `SqlDriver` (`all(sql, params?)`, `run(sql, params?)`), `SqlFlagStoreOptions` (`{ table? }`), `BlobDriver` (`read(): Promise<string | null>`, `write(mutate)`).
 
 ### The store seam
 
